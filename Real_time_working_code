@@ -1,0 +1,500 @@
+# =============================================================================
+# AUTONOMOUS TERRAIN ANALYSIS SYSTEM
+# =============================================================================
+#
+# FEATURES
+# -----------------------------------------------------------------------------
+# ✓ Live Flask video stream
+# ✓ Terrain classification using TensorFlow Lite
+# ✓ Obstacle detection
+# ✓ Slope detection using MPU6050
+# ✓ Speed recommendation
+# ✓ Action recommendation
+# ✓ Manual teleop compatible
+#
+# =============================================================================
+
+from flask import Flask, Response
+import cv2
+import numpy as np
+import tensorflow as tf
+import time
+import math
+import smbus2
+import threading
+
+# =============================================================================
+# CAMERA SETTINGS
+# =============================================================================
+
+CAMERA_INDEX = 1
+VIDEO_WIDTH  = 640
+VIDEO_HEIGHT = 480
+VIDEO_FPS    = 20
+
+# =============================================================================
+# FLASK SETTINGS
+# =============================================================================
+
+STREAM_PORT = 5001
+
+# =============================================================================
+# TFLITE MODEL
+# =============================================================================
+
+MODEL_PATH = "terrain_model.tflite"
+
+IMG_SIZE = 224
+
+terrain_classes = [
+    "Flat",
+    "Rough",
+    "Slope"
+]
+
+# =============================================================================
+# SPEED RECOMMENDATIONS
+# =============================================================================
+
+FLAT_SPEED   = 120
+ROUGH_SPEED  = 80
+SLOPE_SPEED  = 100
+
+UPHILL_BOOST    = 40
+DOWNHILL_REDUCE = 30
+
+MIN_SPEED = 60
+MAX_SPEED = 200
+
+# =============================================================================
+# MPU6050 SETTINGS
+# =============================================================================
+
+MPU_ADDR    = 0x68
+PWR_REG     = 0x6B
+ACCEL_START = 0x3B
+SCALE       = 16384.0
+
+# =============================================================================
+# LOAD TFLITE MODEL
+# =============================================================================
+
+print("\n[INFO] Loading terrain model...")
+
+interpreter = tf.lite.Interpreter(
+    model_path=MODEL_PATH
+)
+
+interpreter.allocate_tensors()
+
+input_details = interpreter.get_input_details()
+
+output_details = interpreter.get_output_details()
+
+print("[INFO] Terrain model loaded successfully")
+
+# =============================================================================
+# CAMERA INIT
+# =============================================================================
+
+cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_V4L2)
+
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, VIDEO_WIDTH)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, VIDEO_HEIGHT)
+cap.set(cv2.CAP_PROP_FPS, VIDEO_FPS)
+
+if not cap.isOpened():
+
+    print("[ERROR] Cannot open camera")
+
+    exit()
+
+print("[INFO] Camera initialized")
+
+# =============================================================================
+# MPU6050 INIT
+# =============================================================================
+
+bus = smbus2.SMBus(1)
+
+bus.write_byte_data(MPU_ADDR, PWR_REG, 0)
+
+time.sleep(0.1)
+
+print("[INFO] MPU6050 initialized")
+
+# =============================================================================
+# GLOBAL FRAME
+# =============================================================================
+
+latest_frame = None
+
+# =============================================================================
+# FLASK APP
+# =============================================================================
+
+app = Flask(__name__)
+
+# =============================================================================
+# MPU6050 READ
+# =============================================================================
+
+def read_axis(reg):
+
+    hi = bus.read_byte_data(MPU_ADDR, reg)
+
+    lo = bus.read_byte_data(MPU_ADDR, reg + 1)
+
+    value = (hi << 8) | lo
+
+    if value >= 32768:
+        value -= 65536
+
+    return value
+
+# =============================================================================
+# SAFE IMU FUNCTION
+# =============================================================================
+
+def get_imu():
+
+    try:
+
+        ax = read_axis(ACCEL_START) / SCALE
+        ay = read_axis(ACCEL_START + 2) / SCALE
+        az = read_axis(ACCEL_START + 4) / SCALE
+
+        magnitude = math.sqrt(ax**2 + ay**2 + az**2)
+
+        return ax, ay, az, magnitude
+
+    except Exception as e:
+
+        print(f"[IMU ERROR] {e}")
+
+        return 0, 0, 0, 0
+
+# =============================================================================
+# TERRAIN CLASSIFICATION
+# =============================================================================
+
+def classify_terrain(frame):
+
+    img = cv2.resize(frame, (IMG_SIZE, IMG_SIZE))
+
+    img = img.astype(np.float32) / 255.0
+
+    img = np.expand_dims(img, axis=0)
+
+    interpreter.set_tensor(
+        input_details[0]['index'],
+        img
+    )
+
+    interpreter.invoke()
+
+    output = interpreter.get_tensor(
+        output_details[0]['index']
+    )
+
+    idx = np.argmax(output)
+
+    confidence = np.max(output)
+
+    terrain = terrain_classes[idx]
+
+    return terrain, confidence
+
+# =============================================================================
+# OBSTACLE DETECTION
+# =============================================================================
+
+def detect_obstacle(frame):
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    blur = cv2.GaussianBlur(gray, (5,5), 0)
+
+    edges = cv2.Canny(blur, 70, 150)
+
+    h, w = edges.shape
+
+    roi = edges[h//2:h, :]
+
+    left = roi[:, :w//3]
+    center = roi[:, w//3:2*w//3]
+    right = roi[:, 2*w//3:]
+
+    left_pixels = cv2.countNonZero(left)
+    center_pixels = cv2.countNonZero(center)
+    right_pixels = cv2.countNonZero(right)
+
+    threshold = 3500
+
+    obstacle = False
+
+    obstacle_side = "None"
+
+    action = "Move Forward"
+
+    if center_pixels > threshold:
+
+        obstacle = True
+
+        if left_pixels < right_pixels:
+
+            obstacle_side = "Right Side"
+
+            action = "Turn Left"
+
+        else:
+
+            obstacle_side = "Left Side"
+
+            action = "Turn Right"
+
+    return obstacle, obstacle_side, action, edges
+
+# =============================================================================
+# FLASK ROUTES
+# =============================================================================
+
+@app.route('/')
+
+def home():
+
+    return "Autonomous Terrain Analysis Running"
+
+# =============================================================================
+
+def generate_frames():
+
+    global latest_frame
+
+    while True:
+
+        if latest_frame is None:
+            continue
+
+        _, buffer = cv2.imencode('.jpg', latest_frame)
+
+        frame_bytes = buffer.tobytes()
+
+        yield (
+            b'--frame\r\n'
+            b'Content-Type: image/jpeg\r\n\r\n' +
+            frame_bytes +
+            b'\r\n'
+        )
+
+# =============================================================================
+
+@app.route('/video_feed')
+
+def video_feed():
+
+    return Response(
+        generate_frames(),
+        mimetype='multipart/x-mixed-replace; boundary=frame'
+    )
+
+# =============================================================================
+# MAIN AUTONOMOUS LOOP
+# =============================================================================
+
+def autonomous_loop():
+
+    global latest_frame
+
+    print("\n========================================")
+    print(" AUTONOMOUS TERRAIN ROVER STARTED ")
+    print("========================================\n")
+
+    while True:
+
+        ret, frame = cap.read()
+
+        if not ret:
+            continue
+
+        display = frame.copy()
+
+        # =====================================================
+        # IMU
+        # =====================================================
+
+        ax, ay, az, magnitude = get_imu()
+
+        # =====================================================
+        # TERRAIN
+        # =====================================================
+
+        terrain, confidence = classify_terrain(frame)
+
+        # =====================================================
+        # SLOPE DETECTION
+        # =====================================================
+
+        slope = "Flat"
+
+        if ay > 0.4:
+
+            slope = "Uphill"
+
+        elif ay < -0.4:
+
+            slope = "Downhill"
+
+        # =====================================================
+        # OBSTACLE DETECTION
+        # =====================================================
+
+        obstacle, obstacle_side, action, edges = detect_obstacle(frame)
+
+        # =====================================================
+        # SPEED RECOMMENDATION
+        # =====================================================
+
+        if terrain == "Flat":
+
+            speed = FLAT_SPEED
+
+        elif terrain == "Rough":
+
+            speed = ROUGH_SPEED
+
+        else:
+
+            speed = SLOPE_SPEED
+
+        if slope == "Uphill":
+
+            speed += UPHILL_BOOST
+
+        elif slope == "Downhill":
+
+            speed -= DOWNHILL_REDUCE
+
+        speed = max(
+            MIN_SPEED,
+            min(speed, MAX_SPEED)
+        )
+
+        # =====================================================
+        # DIRECTION SUGGESTION
+        # =====================================================
+
+        direction = "Forward"
+
+        if obstacle:
+
+            if action == "Turn Left":
+
+                direction = "Left"
+
+            elif action == "Turn Right":
+
+                direction = "Right"
+
+        # =====================================================
+        # DISPLAY OVERLAY
+        # =====================================================
+
+        cv2.putText(
+            display,
+            f"Terrain : {terrain}",
+            (20,40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0,255,0),
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Slope : {slope}",
+            (20,80),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255,0,0),
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Obstacle : {obstacle_side}",
+            (20,120),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0,255,255),
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Action : {action}",
+            (20,160),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255,255,0),
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Direction : {direction}",
+            (20,200),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (255,0,255),
+            2
+        )
+
+        cv2.putText(
+            display,
+            f"Recommended Speed : {speed}",
+            (20,240),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0,165,255),
+            2
+        )
+
+        latest_frame = display.copy()
+
+        # =====================================================
+        # TERMINAL OUTPUT
+        # =====================================================
+
+        print("\n================================")
+
+        print(f"Terrain : {terrain}")
+
+        print(f"Slope   : {slope}")
+
+        print(f"Obstacle: {obstacle_side}")
+
+        print(f"Action  : {action}")
+
+        print(f"Direction : {direction}")
+
+        print(f"Recommended Speed : {speed}")
+
+        print("================================")
+
+        time.sleep(0.35)
+
+threading.Thread(
+    target=autonomous_loop,
+    daemon=True
+).start()
+
+print("\n[STREAM INFO]")
+
+print(f"http://10.12.157.53:{STREAM_PORT}/video_feed\n")
+
+app.run(
+    host='0.0.0.0',
+    port=STREAM_PORT,
+    threaded=True
+)
