@@ -21,24 +21,22 @@ The current implementation recognizes **Flat**, **Rough**, and **Slope** terrain
 
 ## Features
 
-- 📷 Camera-based terrain perception
-- 📈 IMU sensor fusion
-- 🤖 Multimodal deep learning
-- ⚡ Real-time terrain prediction
-- 🧠 MobileNetV2 feature extraction
-- 🔄 Synchronized dataset generation
-- 🚗 Raspberry Pi embedded deployment
-- 🎮 PyBullet simulation
-- 🛣️ Terrain-aware navigation framework
-- 📦 Modular architecture for future expansion
+- Camera-based terrain perception
+- Multimodal deep learning
+- Real-time terrain prediction
+- MobileNetV2 feature extraction
+- Synchronized dataset generation
+- PyBullet simulation
+- Terrain-aware navigation framework
+- Modular architecture for future expansion
 
 ---
 
 ## Current Terrain Classes
 
-- ✅ Flat
-- ✅ Rough
-- ✅ Slope
+- Flat
+- Rough
+- Slope
 
 ### Planned Terrain Classes
 
