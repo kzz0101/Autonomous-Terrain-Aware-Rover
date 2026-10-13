@@ -193,12 +193,6 @@ Future updates will include:
 
 ---
 
-## License
-
-This project is licensed under the **MIT License**.
-
----
-
 ## Author
 
 **Keerthinidhi S**
